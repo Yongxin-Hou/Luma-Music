@@ -68,7 +68,15 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func format(of song:Track) -> String {
         (detectedFormats[song.id] ?? song.url.pathExtension).uppercased()
     }
-    private var queuedImports: [[URL]] = []
+    private struct ImportRequest: Sendable {
+        let urls: [URL]
+        let destination: String?
+        let rescan: URL?
+        var lease: MediaLease?
+    }
+    private var queuedImports: [ImportRequest] = []
+    private var trackPositions: [UUID: Int] = [:]
+    @Published private(set) var folders: [MusicFolder] = []
     @Published private(set) var library = Library()
     @Published private(set) var importing = false
     @Published private(set) var loading = false
@@ -88,8 +96,13 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var volume: Double {
         didSet { audio?.volume = Float(volume); defaults.set(volume,forKey:"volume") }
     }
-    var track: Track? { library.tracks.first { $0.id == library.currentID } }
-    var index: Int? { library.tracks.firstIndex { $0.id == library.currentID } }
+    var track: Track? { index.map { library.tracks[$0] } }
+    var index: Int? { library.currentID.flatMap(position) }
+    private func position(of id: UUID) -> Int? {
+        guard let i = trackPositions[id], library.tracks.indices.contains(i),
+              library.tracks[i].id == id else { return nil }
+        return i
+    }
     private var lyricOffset = 0.0
     var precision: String {
         switch lyrics?.precision {
@@ -117,7 +130,8 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
         desktop.onToggleLock = { [weak self] in self?.toggleLock() }
         do {
             library = try Library.load(from:storage)
-            if let initial = track ?? library.tracks.first { select(initial.id, play:false) }
+            refreshFolders()
+            if let initial = track ?? library.tracks.first { activate(initial.id, play:false) }
         } catch {
             storageOK = false
             notify("曲库文件无法读取，为保护原文件，本次更改不会保存。",error:true)
@@ -137,7 +151,147 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    func openMusic() {
+    var selectedFolderID: String? { library.selectedFolderID }
+    var selectedFolder: MusicFolder? { folder(selectedFolderID) }
+    var importDestination:String? {
+        guard let folder = selectedFolder, folder.isCustom else { return nil }
+        return folder.id
+    }
+
+    var queueFolderID: String? { library.queueFolderID }
+    var visibleTracks: [Track] {
+        guard let selectedFolder else { return library.tracks }
+        return selectedFolder.trackIDs.compactMap { id in
+            position(of: id).map { library.tracks[$0] }
+        }
+    }
+    private func folder(_ id: String?) -> MusicFolder? {
+        guard let id else { return nil }
+        return folders.first { $0.id == id }
+    }
+    private func refreshFolders() {
+        // Build these once per edit. Updating the playback clock, volume or
+        // lyric timing must not walk the entire library.
+        trackPositions = Dictionary(uniqueKeysWithValues: library.tracks.indices.map {
+            (library.tracks[$0].id, $0)
+        })
+        folders = library.folders()
+        if selectedFolderID != nil && selectedFolder == nil { library.selectedFolderID = nil }
+        if let id = queueFolderID {
+            guard let song = library.currentID, folder(id)?.trackIDs.contains(song) == true else {
+                setQueue(nil)
+                return
+            }
+        }
+    }
+    private func setQueue(_ id: String?) {
+        guard queueFolderID != id else { return }
+        recent.removeAll()
+        library.queueFolderID = id
+    }
+    func browseFolder(_ id: String?) {
+        guard id != selectedFolderID, id == nil || folder(id) != nil else { return }
+        library.selectedFolderID = id
+        save()
+    }
+    func playFolder(_ id: String?) {
+        guard id == nil || folder(id) != nil else { return }
+        browseFolder(id)
+        let first = id == nil ? library.tracks.first?.id : selectedFolder?.trackIDs.first
+        guard let first else { notify("文件夹里还没有歌曲。"); return }
+        select(first, play: true)
+    }
+    private func validName(_ value: String, excluding id: String? = nil) -> String? {
+        let name = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { notify("请输入文件夹名称。", error: true); return nil }
+        guard !folders.contains(where: {
+            $0.isCustom && $0.id != id && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
+        }) else { notify("已有同名文件夹，请换一个名称。", error: true); return nil }
+        return name
+    }
+    @discardableResult func createFolder(_ name: String) -> String? {
+        guard let name = validName(name) else { return nil }
+        let group = SavedFolder(id: UUID().uuidString, name: name)
+        library.groups = (library.groups ?? []) + [group]
+        library.selectedFolderID = group.id
+        refreshFolders()
+        save()
+        return group.id
+    }
+    @discardableResult func renameFolder(_ id: String, to name: String) -> Bool {
+        guard let i = library.groups?.firstIndex(where: { $0.id == id }),
+              let name = validName(name, excluding: id) else { return false }
+        library.groups?[i].name = name
+        refreshFolders()
+        save()
+        return true
+    }
+    func addTrack(_ trackID: UUID, to folderID: String) {
+        addTracks([trackID], to: folderID)
+    }
+    func addTracks(_ ids: [UUID], to folderID: String) {
+        guard let group = folder(folderID), group.isCustom else { return }
+        let count = library.appendTracks(ids, to: folderID)
+        guard count > 0 else { notify("没有可添加的新歌曲。"); return }
+        refreshFolders()
+        save()
+        notify("已将 \(count) 首歌加入「\(group.name)」")
+    }
+    func removeTrack(_ trackID: UUID, from folderID: String) {
+        guard let i = library.groups?.firstIndex(where: { $0.id == folderID }) else { return }
+        library.groups?[i].trackIDs.removeAll { $0 == trackID }
+        refreshFolders()
+        save()
+    }
+    func removeFolder(_ id: String) {
+        guard let group = folder(id) else { return }
+        if let url = group.url {
+            guard !importing else { notify("请等导入完成后再移除文件夹。"); return }
+            library.roots?.removeAll { $0.path == url.path }
+            removeTracks(Set(group.trackIDs))
+        } else {
+            library.groups?.removeAll { $0.id == id }
+            refreshFolders()
+            save()
+        }
+    }
+    func revealFile(_ url: URL) {
+        let lease = acquire(url)
+        withExtendedLifetime(lease) { NSWorkspace.shared.activateFileViewerSelecting([lease.url]) }
+    }
+    func openFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "导入本地文件夹"
+        panel.prompt = "导入"
+        panel.message = "包含所有子文件夹的歌曲，并自动匹配同名歌词。"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK { importFiles(panel.urls) }
+    }
+    func rescanFolder(_ id: String) {
+        guard let group = folder(id), let root = group.url else { return }
+        if !group.canRescan {
+            let panel = NSOpenPanel()
+            panel.title = "授权读取「\(group.name)」"
+            panel.prompt = "选择文件夹"
+            panel.message = "请在访达中选择这个文件夹，以便读取其中新增的音乐。"
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.directoryURL = root
+            guard panel.runModal() == .OK, let choice = panel.url else { return }
+            guard choice.standardizedFileURL.resolvingSymlinksInPath().path == root.path else {
+                choice.stopAccessingSecurityScopedResource()
+                notify("请选择原文件夹，或用「导入本地文件夹」添加其他目录。", error: true)
+                return
+            }
+            enqueue(ImportRequest(urls: [choice], destination: nil, rescan: root))
+            return
+        }
+        let lease = acquire(root)
+        enqueue(ImportRequest(urls: [lease.url], destination: nil, rescan: root, lease: lease))
+    }
+    func openMusic(into folderID: String? = nil) {
         let panel = NSOpenPanel()
         panel.title = "添加本地音乐"
         panel.prompt = "添加"
@@ -145,7 +299,7 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = (Library.audioExtensions + Library.lyricExtensions).compactMap { UTType(filenameExtension:$0) }
-        if panel.runModal() == .OK { importFiles(panel.urls) }
+        if panel.runModal() == .OK { importFiles(panel.urls, into: folderID) }
     }
     func openLyrics(for id: UUID? = nil) {
         guard let id = id ?? library.currentID, let song = library.tracks.first(where: { $0.id == id }) else {
@@ -159,32 +313,40 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
         panel.allowedContentTypes = Library.lyricExtensions.compactMap { UTType(filenameExtension:$0) }
         if panel.runModal() == .OK, let file = panel.url { attach(file,to:id) }
     }
-    func importFiles(_ urls: [URL]) {
+    func importFiles(_ urls: [URL], into folderID: String? = nil) {
         guard !urls.isEmpty else { return }
-        if importing { queuedImports.append(urls); return }
+        enqueue(ImportRequest(urls: urls, destination: folderID, rescan: nil))
+    }
+    private func enqueue(_ request: ImportRequest) {
+        if importing { queuedImports.append(request); return }
         importing = true
         let original = library
         Task {
-            // Access granted by the panel or Finder lasts through the import.
-            // Release transient scopes once durable bookmarks have been made.
-            let fresh = await Task.detached(priority:.userInitiated) { Library.captureGrants(urls) }.value
-            defer { for url in urls { url.stopAccessingSecurityScopedResource() } }
-            let (result, report) = await Task.detached(priority:.userInitiated) {
+            let urls = request.urls
+            // A rescan holds a lease until enumeration finishes. Only new
+            // selections carry temporary panel or Finder permissions.
+            let fresh = request.lease == nil ? await Task.detached(priority: .userInitiated) {
+                Library.captureGrants(urls)
+            }.value : [:]
+            defer {
+                if request.lease == nil { for url in urls { url.stopAccessingSecurityScopedResource() } }
+            }
+            let (result, report) = await Task.detached(priority: .userInitiated) {
                 var result = original
-                let report = result.add(urls)
-                return (result,report)
+                let report = result.add(urls, as: request.rescan)
+                return (result, report)
             }.value
             if !fresh.isEmpty {
                 var grants = library.readGrants ?? [:]
                 grants.merge(fresh) { _,new in new }
                 library.readGrants = grants
             }
-            merge(result,report,original:original)
+            merge(result, report, original: original, request: request)
             importing = false
-            if !queuedImports.isEmpty { importFiles(queuedImports.removeFirst()) }
+            if !queuedImports.isEmpty { enqueue(queuedImports.removeFirst()) }
         }
     }
-    private func merge(_ result:Library,_ report:ImportReport,original:Library) {
+    private func merge(_ result:Library, _ report:ImportReport, original:Library, request:ImportRequest) {
         var changed = Set(report.updated)
         let old = Dictionary(uniqueKeysWithValues:original.tracks.map{ ($0.id,$0) })
         let added = Set(report.added)
@@ -204,13 +366,26 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
             changed.insert(id)
             unmatched = 0
         }
+        target.rememberRoots(report.roots)
+        let destination = folder(request.destination)
+        let grouped = destination.map { target.appendTracks(report.imported, to: $0.id) } ?? 0
+        // Do not redirect someone who switched folders during a long scan.
+        if request.rescan == nil && original.selectedFolderID == selectedFolderID {
+            if let destination { target.selectedFolderID = destination.id }
+            else if report.roots.count == 1 && request.urls.count == 1 {
+                target.selectedFolderID = MusicFolder.localID(report.roots[0])
+            } else if !report.imported.isEmpty {
+                target.selectedFolderID = nil
+            }
+        }
         target.pruneGrants()
         library = target
+        refreshFolders()
         save()
-        if track == nil, let first = library.tracks.first {
+        if track == nil, let first = visibleTracks.first ?? library.tracks.first {
             select(first.id,play:false)
         } else if let id = library.currentID, audioIssue != nil {
-            select(id,play:false)
+            activate(id,play:false)
         } else if let id = library.currentID, changed.contains(id) {
             loadLyrics()
         }
@@ -226,12 +401,18 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
             notify("部分文件的授权未能保存。若重启后无法访问，请重新添加所在文件夹。",error:true)
             return
         }
-        if unmatched > 0 {
+        if request.rescan != nil && report.roots.isEmpty {
+            notify("无法读取文件夹，请检查文件位置或重新导入。", error: true)
+        } else if unmatched > 0 {
             notify("有 \(unmatched) 份歌词未匹配，请选中歌曲后点「添加歌词」。",error:true)
+        } else if let destination, grouped > 0 {
+            notify("已将 \(grouped) 首歌加入「\(destination.name)」")
         } else if !added.isEmpty {
             notify("已添加 \(added.count) 首歌曲")
         } else if !changed.isEmpty {
             notify("已关联 \(changed.count) 份歌词")
+        } else if !report.roots.isEmpty {
+            notify(request.rescan == nil ? "已导入文件夹，没有新增歌曲。" : "扫描完成，没有新增歌曲。")
         } else {
             notify("没有新增歌曲，请检查格式或是否已在曲库中。")
         }
@@ -251,31 +432,56 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
         save()
         if id == library.currentID { loadLyrics() }
     }
-    func remove(_ id:UUID) {
-        guard let i = library.tracks.firstIndex(where: { $0.id == id }) else { return }
-        let selected = id == library.currentID
-        library.tracks.remove(at:i)
+    func remove(_ id: UUID) {
+        guard trackPositions[id] != nil else { return }
+        removeTracks([id])
+    }
+    private func removeTracks(_ ids: Set<UUID>) {
+        let previousID = library.currentID
+        let currentRemoved = previousID.map(ids.contains) ?? false
+        let nextIndex = index ?? 0
+        let oldQueue = folder(queueFolderID)
+        // When the user removes the last track in a local folder, discard
+        // its permission too. Unrelated explicitly added empty folders stay.
+        let emptied = Set(folders.compactMap { entry -> String? in
+            guard let path = entry.url?.path, !entry.trackIDs.isEmpty,
+                  entry.trackIDs.allSatisfy(ids.contains) else { return nil }
+            return path
+        })
+        library.roots?.removeAll { emptied.contains($0.path) }
+        library.tracks.removeAll { ids.contains($0.id) }
+        if var groups = library.groups {
+            for i in groups.indices { groups[i].trackIDs.removeAll(where: ids.contains) }
+            library.groups = groups
+        }
         library.pruneGrants()
-        recent.removeAll { $0 == id }
-        detectedFormats[id] = nil
-        if selected {
-            library.currentID = nil
-            if library.tracks.isEmpty { reset() }
-            else { select(library.tracks[min(i,library.tracks.count-1)].id,play:false) }
+        recent.removeAll(where: ids.contains)
+        detectedFormats = detectedFormats.filter { !ids.contains($0.key) }
+        if currentRemoved { library.currentID = nil }
+        refreshFolders()
+        if currentRemoved {
+            if let queue = folder(oldQueue?.id), !queue.trackIDs.isEmpty {
+                setQueue(queue.id)
+                let position = oldQueue?.trackIDs.prefix { $0 != previousID }.filter { !ids.contains($0) }.count ?? 0
+                activate(queue.trackIDs[min(position, queue.trackIDs.count - 1)], play: false)
+            } else if !library.tracks.isEmpty {
+                activate(library.tracks[min(nextIndex, library.tracks.count - 1)].id, play: false)
+            } else { reset() }
         }
         save()
     }
     func clearLibrary() {
         guard !importing, storageOK else { return }
         let alert = NSAlert()
-        alert.messageText = "从曲库中移除所有歌曲？"
-        alert.informativeText = "这会清除本机曲库、歌词关联、时间偏移和保存的文件访问授权。磁盘上的音乐与歌词原件会保留。"
+        alert.messageText = "清空曲库和所有文件夹？"
+        alert.informativeText = "这会清除曲库记录、文件夹分组、歌词关联、时间偏移和保存的文件访问授权。磁盘上的音乐与歌词原件会保留。"
         alert.addButton(withTitle:"取消")
         alert.addButton(withTitle:"清空曲库")
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         do {
             try Library().save(to:storage)
             library = Library()
+            refreshFolders()
             recent.removeAll()
             detectedFormats.removeAll()
             reset()
@@ -308,7 +514,17 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
         refresh()
     }
     func select(_ id:UUID, play:Bool) {
-        guard let selected = library.tracks.first(where: { $0.id == id }) else { return }
+        guard trackPositions[id] != nil else { return }
+        let scope = selectedFolder?.trackIDs.contains(id) == true ? selectedFolderID : nil
+        if scope != queueFolderID {
+            setQueue(scope)
+            if library.currentID == id { save() }
+        }
+        activate(id, play: play)
+    }
+    private func activate(_ id:UUID, play:Bool) {
+        guard let position = trackPositions[id] else { return }
+        let selected = library.tracks[position]
         if library.currentID == id, audio != nil || loading {
             if play && !playing { start() }
             return
@@ -445,10 +661,10 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
     func togglePlayback() {
         if previewing { stopPreview(); return }
-        if library.tracks.isEmpty { openMusic(); return }
+        if library.tracks.isEmpty { openMusic(into:importDestination); return }
         if playing { pause() }
         else if loading { pendingPlay.toggle() }
-        else if audio == nil, let id = library.currentID { select(id,play:true) }
+        else if audio == nil, let id = library.currentID { activate(id,play:true) }
         else { start() }
     }
     private func start() {
@@ -478,8 +694,8 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
         refresh()
     }
     func step(_ direction:Int, automatic:Bool = false) {
-        guard let index else { return }
-        let list = library.tracks
+        let list = folder(queueFolderID)?.trackIDs ?? library.tracks.map(\.id)
+        guard let index = list.firstIndex(where: { $0 == library.currentID }) else { return }
         if automatic && mode == .sequential && index+1 == list.count {
             playing = false
             clock.seconds = duration
@@ -491,16 +707,16 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
         var target = (index + direction + list.count) % list.count
         if automatic && mode == .repeatOne { target = index }
         if mode == .random, list.count>1 {
-            if direction < 0, let last = recent.popLast(), let i = list.firstIndex(where: { $0.id == last }) {
+            if direction < 0, let last = recent.popLast(), let i = list.firstIndex(of: last) {
                 target = i
             } else {
-                recent.append(list[index].id)
+                recent.append(list[index])
                 if recent.count > 100 { recent.removeFirst() }
                 target = (index + Int.random(in:1..<list.count)) % list.count
             }
         }
         if target == index, audio != nil { seek(0); start() }
-        else { select(list[target].id,play:true) }
+        else { activate(list[target],play:true) }
     }
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor [weak self] in

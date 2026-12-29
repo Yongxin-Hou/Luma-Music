@@ -53,7 +53,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps:true)
     }
-    @objc private func openFiles() { showMain(); player.openMusic() }
+    @objc private func openFiles() { showMain(); player.openMusic(into:player.importDestination) }
+    @objc private func importFolder() { showMain(); player.openFolder() }
+    @objc private func createFolder() { showMain(); player.promptFolder() }
+    @objc private func findSongs() {
+        showMain()
+        NotificationCenter.default.post(name:.findSongs,object:nil)
+    }
     @objc private func chooseLyrics() { showMain(); player.openLyrics() }
     @objc private func togglePlay() { player.togglePlayback() }
     @objc private func previous() { player.step(-1) }
@@ -99,6 +105,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         add(app,"退出流光音乐",#selector(NSApplication.terminate(_:)),"q",[.command],true)
         let file = submenu("文件")
         add(file,"添加音乐或文件夹…",#selector(openFiles),"o")
+        add(file,"导入文件夹…",#selector(importFolder),"o",[.command,.shift])
+        add(file,"新建文件夹…",#selector(createFolder),"n",[.command,.shift])
         add(file,"添加或更换歌词…",#selector(chooseLyrics),"l")
         add(file,"清空曲库与文件授权…",#selector(clearLibrary))
         file.addItem(.separator())
@@ -108,6 +116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         add(edit,"复制",#selector(NSText.copy(_:)),"c",[.command],true)
         add(edit,"粘贴",#selector(NSText.paste(_:)),"v",[.command],true)
         add(edit,"全选",#selector(NSText.selectAll(_:)),"a",[.command],true)
+        edit.addItem(.separator())
+        add(edit,"搜索歌曲",#selector(findSongs),"f")
         let play = submenu("播放")
         add(play,"播放或暂停",#selector(togglePlay),"p")
         add(play,"上一首",#selector(previous),"\u{f702}")
@@ -131,7 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
     func validateMenuItem(_ item:NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(clearLibrary): return !player.importing && !player.library.tracks.isEmpty
+        case #selector(clearLibrary): return !player.importing && (!player.library.tracks.isEmpty || !player.folders.isEmpty)
         case #selector(toggleDesktop): item.state = (player.desktopOn || player.previewing) ? .on : .off
         case #selector(toggleLock): item.state = player.locked ? .on : .off
         case #selector(chooseLyrics),#selector(previous),#selector(next): return player.library.currentID != nil

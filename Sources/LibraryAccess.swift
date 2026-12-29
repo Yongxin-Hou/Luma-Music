@@ -69,6 +69,9 @@ extension Library {
     mutating func pruneGrants() {
         guard let old = readGrants, !old.isEmpty else { return }
         var used = Set<String>()
+        for root in roots ?? [] {
+            for path in Self.rootPaths(for: root) where old[path]?.directory == true { used.insert(path) }
+        }
         for song in tracks {
             for url in [song.url,song.lyricURL].compactMap({$0}) {
                 for path in Self.rootPaths(for:url) where old[path] != nil { used.insert(path) }

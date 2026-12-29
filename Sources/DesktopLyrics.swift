@@ -47,19 +47,22 @@ final class KaraokeLineView: NSView {
             }
             return CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
         }
-        var whiteLine = shape(.white,stroke: outline)
+        let unsung = outline ? NSColor.white : NSColor(srgbRed:0.28,green:0.34,blue:0.35,alpha:1)
+        var whiteLine = shape(unsung,stroke: outline)
         let natural = CGFloat(CTLineGetTypographicBounds(whiteLine,nil,nil,nil))
         if natural > available {
             let reduced = max(outline ? min(22,size) : 15, size * available / natural)
             font = NSFont.systemFont(ofSize: reduced, weight: outline ? .bold : .semibold)
-            whiteLine = shape(.white,stroke: outline)
+            whiteLine = shape(unsung,stroke: outline)
         }
         var ascent: CGFloat = 0, descent: CGFloat = 0
         width = CGFloat(CTLineGetTypographicBounds(whiteLine,&ascent,&descent,nil))
         baselineOffset = (descent - ascent) / 2
         base = whiteLine
         white = outline ? shape(.white,stroke:false) : whiteLine
-        gold = shape(NSColor(srgbRed:1,green:212/255,blue:59/255,alpha:1),stroke:false)
+        let sung = outline ? NSColor(srgbRed:1,green:212/255,blue:59/255,alpha:1)
+                           : NSColor(srgbRed:0.015,green:0.48,blue:0.40,alpha:1)
+        gold = shape(sung,stroke:false)
         positions = [0]
         var index = 0
         for character in text {
