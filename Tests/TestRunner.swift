@@ -8,6 +8,7 @@ enum TestRunner {
             do {
                 try LyricsTests.run()
                 try await SandboxTests.run()
+                try await FolderTests.run()
                 try await AudioFormatTests.run()
                 print("All tests passed")
                 exit(0)
